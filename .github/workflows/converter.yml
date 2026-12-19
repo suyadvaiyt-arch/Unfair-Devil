@@ -1,0 +1,148 @@
+
+name: UNFAIR DEX CONVERTER
+
+on:
+  workflow_dispatch:
+    inputs:
+      firebase_url:
+        description: "Firebase Realtime Database URL"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android DEX
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Build Tools
+        run: |
+          sdkmanager "platforms;android-35"
+          sdkmanager "build-tools;35.0.0"
+
+      - name: Prepare Firebase URL
+        env:
+          FIREBASE_URL: ${{ inputs.firebase_url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          url = os.environ["FIREBASE_URL"].strip().rstrip("/")
+          parsed = urlparse(url)
+
+          valid_host = (
+              parsed.hostname and
+              (parsed.hostname.endswith(".firebaseio.com")
+               or parsed.hostname.endswith(".firebasedatabase.app"))
+          )
+
+          if parsed.scheme != "https" or not valid_host:
+              raise SystemExit("Invalid Firebase URL")
+
+          if parsed.path or parsed.query or parsed.fragment:
+              raise SystemExit("Enter the database root URL only")
+
+          source = Path(
+              "input/java/com/example/licensedialog/devil.java"
+          )
+
+          code = source.read_text(encoding="utf-8")
+
+          km = re.search(
+              r'int\[\]\s+K\s*=\s*\{([^}]*)\}',
+              code
+          )
+
+          if not km:
+              raise SystemExit("K array not found")
+
+          key = [
+              int(x.strip(), 0)
+              for x in km.group(1).split(",")
+              if x.strip()
+          ]
+
+          if not key:
+              raise SystemExit("Invalid K array")
+
+          encoded = ",".join(
+              str(ord(char) ^ key[i % len(key)])
+              for i, char in enumerate(url)
+          )
+
+          code, count = re.subn(
+              r'int\[\]\s+D\s*=\s*\{[^}]*\};',
+              'int[] D = {' + encoded + '};',
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise SystemExit("D array replacement failed")
+
+          target = Path(
+              "build/src/com/example/licensedialog/devil.java"
+          )
+
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(code, encoding="utf-8")
+
+          print("Firebase URL updated successfully.")
+          PY
+
+      - name: Compile Java
+        run: |
+          mkdir -p build/classes
+
+          javac \
+            -source 8 \
+            -target 8 \
+            -classpath "$ANDROID_HOME/platforms/android-35/android.jar" \
+            -d build/classes \
+            build/src/com/example/licensedialog/devil.java
+
+      - name: Package Java Classes
+        run: |
+          jar cf build/classes.jar -C build/classes .
+
+      - name: Convert to DEX
+        run: |
+          mkdir -p output
+
+          "$ANDROID_HOME/build-tools/35.0.0/d8" \
+            --release \
+            --min-api 23 \
+            --lib "$ANDROID_HOME/platforms/android-35/android.jar" \
+            --output output \
+            build/classes.jar
+
+      - name: Validate DEX
+        run: |
+          test -s output/classes.dex
+          echo "DEX build successful!"
+
+      - name: Upload DEX
+        uses: actions/upload-artifact@v4
+        with:
+          name: UNFAIR-DEX-OUTPUT
+          path: output/classes.dex
+          if-no-files-found: error
+          retention-days: 7
